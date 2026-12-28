@@ -66,8 +66,9 @@
     },
     {
       "id": "openslide-leica-1",
-      "url": "https://openslide.cs.cmu.edu/download/openslide-testdata/Leica/Leica-1.scn",
-      "revision": "published-testdata",
+      "url": "https://huggingface.co/datasets/neurodeskorg/webapps/resolve/cfff0272e4e7cdbc324863f15f55edd8a848acfb/openslide/Leica/Leica-1.scn",
+      "source_url": "https://openslide.cs.cmu.edu/download/openslide-testdata/Leica/Leica-1.scn",
+      "revision": "neurodeskorg/webapps@cfff0272e4e7cdbc324863f15f55edd8a848acfb",
       "license_url": "https://openslide.cs.cmu.edu/download/openslide-testdata/Leica/",
       "members": [
         {

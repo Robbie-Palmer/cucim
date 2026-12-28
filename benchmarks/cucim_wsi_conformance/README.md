@@ -20,7 +20,7 @@ verifies both size and digest before a reader is opened.
 | Source | Coverage | License |
 | --- | --- | --- |
 | [WSILabs wsi-fixtures v8](https://github.com/WSILabs/wsi-fixtures/releases/tag/v8), source `3c52c9594a87d51a177836bbcce1350132392bbb` | Aperio JPEG and JPEG 2000; ImageScope JPEG, LZW, and uncompressed tiled TIFF | Per-file `CC0-1.0` or `CC-BY-4.0`; see the manifest and upstream sidecars |
-| [OpenSlide Leica test data](https://openslide.cs.cmu.edu/download/openslide-testdata/Leica/) | `Leica-1.scn`, 291,812,870 bytes | Free to use and distribute, with or without modification; credit Yves Sucaet |
+| [OpenSlide Leica test data](https://openslide.cs.cmu.edu/download/openslide-testdata/Leica/), acquired from the `neurodeskorg/webapps` public mirror pinned at `cfff0272e4e7cdbc324863f15f55edd8a848acfb` | `Leica-1.scn`, 291,812,870 bytes | Free to use and distribute, with or without modification; credit Yves Sucaet |
 | [`generate_anisotropic_tiff.py`](generate_anisotropic_tiff.py) | Generic uncompressed tiled TIFF, including partial edge tiles and 0.25 × 0.5 µm/px | `Apache-2.0` |
 
 The anisotropic TIFF is generated from an asymmetric pixel formula by a

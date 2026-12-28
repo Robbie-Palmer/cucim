@@ -30,6 +30,10 @@ def test_fixture_manifest_is_complete_and_unambiguous() -> None:
     ] + manifest["generated"]
 
     assert manifest["schema_version"] == "cucim-wsi-conformance-fixtures-v1"
+    for source in manifest["sources"]:
+        assert source["url"].startswith("https://")
+        assert source["revision"]
+        assert source["license_url"].startswith("https://")
     assert {member["format"] for member in members} >= {
         "aperio-svs",
         "leica-scn",
@@ -42,6 +46,13 @@ def test_fixture_manifest_is_complete_and_unambiguous() -> None:
         assert len(member["sha256"]) == 64
         assert member["license_spdx"]
         assert member["attribution"]
+
+    leica = next(
+        source
+        for source in manifest["sources"]
+        if source["id"] == "openslide-leica-1"
+    )
+    assert leica["source_url"].endswith("/Leica/Leica-1.scn")
 
 
 def test_anisotropic_fixture_is_byte_reproducible(tmp_path: Path) -> None:
