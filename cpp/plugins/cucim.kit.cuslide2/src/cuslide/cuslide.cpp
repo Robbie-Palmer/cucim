@@ -17,14 +17,40 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <charconv>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <memory_resource>
 #include <memory>
+#include <optional>
 
 using json = nlohmann::json;
+
+static std::optional<float> aperio_mpp(const json& metadata)
+{
+    const auto aperio = metadata.find("aperio");
+    if (aperio == metadata.end() || !aperio->is_object())
+    {
+        return std::nullopt;
+    }
+    const auto mpp = aperio->find("MPP");
+    if (mpp == aperio->end() || !mpp->is_string())
+    {
+        return std::nullopt;
+    }
+    const auto& text = mpp->get_ref<const std::string&>();
+    float value = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !std::isfinite(value) || value <= 0)
+    {
+        return std::nullopt;
+    }
+    return value;
+}
 
 const struct cucim::PluginImplDesc kPluginImpl = {
     "cucim.kit.cuslide2", // name
@@ -303,7 +329,13 @@ static bool CUCIM_ABI parser_parse(CuCIMFileHandle_ptr handle_ptr, cucim::io::fo
     const auto x_resolution = level0_ifd->x_resolution();
     const auto y_resolution = level0_ifd->y_resolution();
 
-    if (has_ome_physical_size_x && has_ome_physical_size_y)
+    if (const auto mpp = aperio_mpp(parsed_metadata))
+    {
+        // Aperio records a scalar calibration. Apply it to both Y and X.
+        spacing.insert(spacing.end(), { *mpp, *mpp, 1.0f });
+        spacing_units.insert(spacing_units.end(), { micrometer_unit, micrometer_unit });
+    }
+    else if (has_ome_physical_size_x && has_ome_physical_size_y)
     {
         spacing.emplace_back(static_cast<float>(ome_physical_size_y));
         spacing.emplace_back(static_cast<float>(ome_physical_size_x));

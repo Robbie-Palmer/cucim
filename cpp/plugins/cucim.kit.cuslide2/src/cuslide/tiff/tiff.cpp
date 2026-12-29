@@ -233,13 +233,11 @@ static std::string strip_string(const std::string& str)
 
 static void parse_aperio_svs_metadata(std::shared_ptr<IFD>& first_ifd, json& metadata)
 {
-    (void)metadata;
     std::string& desc = first_ifd->image_description();
 
-    // Assumes that metadata's image description starts with 'Aperio '.
-    // It is handled by 'resolve_vendor_format()'
+    // The first field contains the vendor header rather than a key/value pair.
     std::vector<std::string> items = split_string(desc, "|");
-    if (items.size() < 1)
+    if (items.empty())
     {
         return;
     }
@@ -247,10 +245,10 @@ static void parse_aperio_svs_metadata(std::shared_ptr<IFD>& first_ifd, json& met
     metadata.emplace("Header", items[0]);
     for (size_t i = 1; i < items.size(); ++i)
     {
-        std::vector<std::string> key_value = split_string(items[i], " = ");
-        if (key_value.size() == 2)
+        const size_t separator = items[i].find('=');
+        if (separator != std::string::npos)
         {
-            metadata.emplace(std::move(strip_string(key_value[0])), std::move(strip_string(key_value[1])));
+            metadata[strip_string(items[i].substr(0, separator))] = strip_string(items[i].substr(separator + 1));
         }
     }
 }
@@ -508,16 +506,19 @@ void TIFF::construct_ifds()
     // Detect vendor format and classify IFDs
     resolve_vendor_format();
 
-    // Sort resolution levels by size (largest first)
-    std::sort(level_to_ifd_idx_.begin(), level_to_ifd_idx_.end(),
-             [this](const size_t& a, const size_t& b) {
-        uint32_t width_a = this->ifds_[a]->width();
-        uint32_t width_b = this->ifds_[b]->width();
-        if (width_a != width_b) {
-            return width_a > width_b;
-        }
-        return this->ifds_[a]->height() > this->ifds_[b]->height();
-    });
+    // Aperio's baseline and reduced levels are already in directory order.
+    if (tiff_type_ != TiffType::Aperio)
+    {
+        std::sort(level_to_ifd_idx_.begin(), level_to_ifd_idx_.end(), [this](size_t a, size_t b) {
+            const uint32_t width_a = ifds_[a]->width();
+            const uint32_t width_b = ifds_[b]->width();
+            if (width_a != width_b)
+            {
+                return width_a > width_b;
+            }
+            return ifds_[a]->height() > ifds_[b]->height();
+        });
+    }
 
     #ifdef DEBUG
     cucim::print("✅ TIFF initialization complete: {} levels, {} associated images\n",
@@ -643,11 +644,9 @@ void TIFF::resolve_vendor_format()
     {
         bool is_aperio = false;
 
-        // Method 1: Check ImageDescription starts with "Aperio "
+        // Method 1: Check the first tiled image's ImageDescription.
         auto& image_desc = first_ifd->image_description();
-        std::string_view prefix("Aperio ");
-        auto res = std::mismatch(prefix.begin(), prefix.end(), image_desc.begin());
-        if (res.first == prefix.end())
+        if (image_desc.starts_with("Aperio") && first_ifd->tile_width() != 0)
         {
             is_aperio = true;
         }
@@ -665,9 +664,10 @@ void TIFF::resolve_vendor_format()
             }
         }
 
-        if (is_aperio)
+        if (is_aperio && first_ifd->tile_width() != 0)
         {
             _populate_aperio_svs_metadata(ifd_count, json_metadata, first_ifd);
+            return;
         }
     }
 
@@ -1274,63 +1274,48 @@ void TIFF::_populate_philips_tiff_metadata(uint16_t ifd_count, void* metadata, s
 
 void TIFF::_populate_aperio_svs_metadata(uint16_t ifd_count, void* metadata, std::shared_ptr<IFD>& first_ifd)
 {
-    (void)ifd_count;
-    (void)metadata;
-    (void)first_ifd;
     json* json_metadata = reinterpret_cast<json*>(metadata);
-    (void)json_metadata;
-
-    int32_t non_tile_image_count = 0;
-
-    // Append associated images
-    // NOTE: For Aperio SVS, associated images are identified by SubfileType:
-    //   - SubfileType=0 at index 1: thumbnail (reduced resolution copy)
-    //   - SubfileType=1: label image
-    //   - SubfileType=9: macro image
-    // Pyramid levels typically have SubfileType=0 and are tiled, but may be strip-based
-    for (int index = 1, level_index = 1; index < ifd_count; ++index, ++level_index)
+    level_to_ifd_idx_.clear();
+    for (size_t index = 0; index < ifd_count; ++index)
     {
-        auto& ifd = ifds_[index];
-        uint64_t subfile_type = ifd->subfile_type();
-
-        // Check if this is an associated image based on SubfileType
-        bool is_associated = false;
-        std::string associated_name;
-
-        if (index == 1 && subfile_type == 0 && ifd->tile_width() == 0)
+        const auto& ifd = ifds_[index];
+        if (ifd->tile_width() != 0)
         {
-            // First non-main IFD with SubfileType=0 and strip-based: likely thumbnail
-            is_associated = true;
+            level_to_ifd_idx_.push_back(index);
+            continue;
+        }
+
+        const char* associated_name = nullptr;
+#ifdef CUCIM_HAS_NVIMGCODEC
+        const auto directory_index = nvimgcodec_parser_->get_ifd(ifd->index()).index;
+#else
+        const auto directory_index = ifd->index();
+#endif
+        if (directory_index == 1)
+        {
             associated_name = "thumbnail";
         }
-        else if (subfile_type == 1)
+        else if (ifd->subfile_type() == 1)
         {
-            // SubfileType=1: label image
-            is_associated = true;
             associated_name = "label";
         }
-        else if (subfile_type == 9)
+        else if (ifd->subfile_type() == 9)
         {
-            // SubfileType=9: macro image
-            is_associated = true;
             associated_name = "macro";
         }
 
-        if (is_associated)
+        if (associated_name)
         {
-            ++non_tile_image_count;
             AssociatedImageBufferDesc buf_desc{};
             buf_desc.type = AssociatedImageBufferType::IFD;
             buf_desc.compression = static_cast<cucim::codec::CompressionMethod>(ifd->compression());
             buf_desc.ifd_index = index;
             associated_images_.emplace(associated_name, buf_desc);
-
-            // Remove from pyramid levels
-            level_to_ifd_idx_.erase(level_to_ifd_idx_.begin() + level_index);
-            --level_index;
-            continue;
         }
-        // If not associated, keep as pyramid level (even if strip-based)
+    }
+    if (level_to_ifd_idx_.empty())
+    {
+        throw std::runtime_error("Aperio TIFF has no tiled pyramid levels");
     }
 
     // Set TIFF type
