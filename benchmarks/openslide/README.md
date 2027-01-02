@@ -31,7 +31,7 @@ No fixture binary is checked into Git.
 Acquire all fixtures into the ignored local data directory:
 
 ```bash
-python benchmarks/wsi_conformance/fetch_fixtures.py
+python benchmarks/openslide/fetch_fixtures.py
 ```
 
 ## Run released cuCIM and current main separately
@@ -44,9 +44,9 @@ Install the OpenSlide shared library and set `ENABLE_CUSLIDE2=1` explicitly.
 For the released baseline:
 
 ```bash
-ENABLE_CUSLIDE2=1 python benchmarks/wsi_conformance/conformance.py \
+ENABLE_CUSLIDE2=1 python benchmarks/openslide/conformance.py \
   --implementation-label released-v26.10.00 \
-  --output benchmarks/wsi_conformance/reports/released-v26.10.00.json
+  --output benchmarks/openslide/reports/released-v26.10.00.json
 ```
 
 For a source build from the checked-out main commit:
@@ -54,9 +54,9 @@ For a source build from the checked-out main commit:
 ```bash
 CUCIM_CONFORMANCE_SOURCE_COMMIT=$(git rev-parse HEAD) \
   ENABLE_CUSLIDE2=1 \
-  python benchmarks/wsi_conformance/conformance.py \
+  python benchmarks/openslide/conformance.py \
   --implementation-label current-main-$(git rev-parse --short=12 HEAD) \
-  --output benchmarks/wsi_conformance/reports/current-main.json
+  --output benchmarks/openslide/reports/current-main.json
 ```
 
 Follow [`CONTRIBUTING.md`](../../CONTRIBUTING.md) to build and install the checkout before the second
@@ -116,5 +116,5 @@ These numbers describe single-region latency.
 Run the runner's focused contract tests with:
 
 ```bash
-python -m pytest benchmarks/wsi_conformance/tests
+python -m pytest benchmarks/openslide/tests
 ```
