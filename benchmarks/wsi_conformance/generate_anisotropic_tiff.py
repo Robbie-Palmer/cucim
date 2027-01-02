@@ -120,9 +120,7 @@ def generate(path: Path) -> None:
     struct.pack_into("<I", output, 10 + entry_count * 12, 0)
 
     struct.pack_into("<HHH", output, bits_offset, 8, 8, 8)
-    output[description_offset : description_offset + len(description)] = (
-        description
-    )
+    output[description_offset : description_offset + len(description)] = description
     struct.pack_into("<II", output, x_resolution_offset, 40_000, 1)
     struct.pack_into("<II", output, y_resolution_offset, 20_000, 1)
     output[software_offset : software_offset + len(software)] = software

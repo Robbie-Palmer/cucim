@@ -48,9 +48,7 @@ def test_fixture_manifest_is_complete_and_unambiguous() -> None:
         assert member["attribution"]
 
     leica = next(
-        source
-        for source in manifest["sources"]
-        if source["id"] == "openslide-leica-1"
+        source for source in manifest["sources"] if source["id"] == "openslide-leica-1"
     )
     assert leica["source_url"].endswith("/Leica/Leica-1.scn")
 
@@ -91,19 +89,17 @@ def test_pyramid_comparison_checks_dimensions_and_downsamples() -> None:
 
 
 def test_pixel_tolerance_ignores_only_transparent_openslide_pixels() -> None:
-    openslide = np.array(
-        [[[10, 20, 30, 255], [200, 200, 200, 0]]], dtype=np.uint8
-    )
+    openslide = np.array([[[10, 20, 30, 255], [200, 200, 200, 0]]], dtype=np.uint8)
     cucim = np.array([[[11, 20, 29], [0, 0, 0]]], dtype=np.uint8)
 
-    agreement = conformance._pixel_agreement(np, openslide, cucim)
+    agreement = conformance._pixel_agreement(openslide, cucim)
     assert agreement == {
         "comparable": True,
         "samples": 3,
         "maximum_absolute_error": 1,
         "mean_absolute_error": 2 / 3,
     }
-    assert conformance._outside_rgb_zero(np, openslide, cucim)
+    assert conformance._outside_rgb_zero(openslide, cucim)
 
 
 def test_alpha_comparison_distinguishes_rgb_from_rgba_at_edges() -> None:
@@ -111,8 +107,8 @@ def test_alpha_comparison_distinguishes_rgb_from_rgba_at_edges() -> None:
     rgb = openslide[:, :, :3]
     rgba = openslide.copy()
 
-    implicit = conformance._alpha_agreement(np, openslide, rgb)
-    explicit = conformance._alpha_agreement(np, openslide, rgba)
+    implicit = conformance._alpha_agreement(openslide, rgb)
+    explicit = conformance._alpha_agreement(openslide, rgba)
     assert implicit["representation"] == "implicit-opaque-rgb"
     assert not implicit["exact"]
     assert explicit["representation"] == "explicit-alpha"
@@ -124,3 +120,20 @@ def test_mpp_axes_are_compared_independently() -> None:
     assert conformance._close(0.5, 0.5)
     assert not conformance._close(0.25, 0.5)
     assert not conformance._close(0.5, 0.25)
+
+
+def test_numeric_metadata_distinguishes_missing_and_invalid() -> None:
+    errors: dict[str, str] = {}
+    assert conformance._parse_number("0.25", float, "mpp-x", errors) == 0.25
+    assert conformance._parse_number(None, float, "mpp-y", errors) is None
+    assert not errors
+    assert conformance._parse_number("NaN", float, "mpp-y", errors) is None
+    assert conformance._bounds({"bounds-width": 1.5}, errors) is None
+    assert errors == {"mpp-y": "'NaN'", "bounds-width": "1.5"}
+
+
+def test_residency_is_measured_before_cupy_conversion() -> None:
+    cpu_pixels = np.zeros((1, 1, 3), dtype=np.uint8)
+    pixels, resident = conformance._copy_pixels(None, cpu_pixels)
+    assert pixels is cpu_pixels
+    assert not resident

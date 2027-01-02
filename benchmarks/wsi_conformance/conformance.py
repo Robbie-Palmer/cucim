@@ -8,27 +8,34 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
 import statistics
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from importlib import metadata
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+if TYPE_CHECKING:
+    from openslide import OpenSlide
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_MANIFEST = HERE / "fixtures.json"
 DEFAULT_FIXTURE_ROOT = HERE / "data"
+FIXTURE_SCHEMA = "cucim-wsi-conformance-fixtures-v1"
+_BOUNDS_KEYS = ("bounds-x", "bounds-y", "bounds-width", "bounds-height")
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as source:
-        while block := source.read(1024 * 1024):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def _package_version(*names: str) -> str | None:
@@ -40,22 +47,20 @@ def _package_version(*names: str) -> str | None:
     return None
 
 
-def _optional_float(value: Any) -> float | None:
+def _parse_number[T: (int, float)](
+    value: object, convert: Callable[[str], T], key: str, errors: dict[str, str]
+) -> T | None:
+    """Parse reader metadata and retain the field name and value on failure."""
     if value is None:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _optional_int(value: Any) -> int | None:
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+        number = convert(str(value))
+        if isinstance(number, int) or math.isfinite(number):
+            return number
+    except ValueError:
+        pass
+    errors[key] = repr(value)
+    return None
 
 
 def _check(name: str, passed: bool | None, **details: Any) -> dict[str, Any]:
@@ -63,9 +68,7 @@ def _check(name: str, passed: bool | None, **details: Any) -> dict[str, Any]:
     return {"name": name, "status": status, "details": details}
 
 
-def _close(
-    left: float | None, right: float | None, relative: float = 1e-4
-) -> bool:
+def _close(left: float | None, right: float | None, relative: float = 1e-4) -> bool:
     if left is None or right is None:
         return left is right
     return abs(left - right) <= max(1e-6, abs(left) * relative)
@@ -82,24 +85,20 @@ def _pyramid_matches(
         and len(left_downsamples) == len(right_downsamples)
         and all(
             _close(left, right, relative=1e-6)
-            for left, right in zip(
-                left_downsamples, right_downsamples, strict=True
-            )
+            for left, right in zip(left_downsamples, right_downsamples, strict=True)
         )
     )
 
 
-def _bounds(properties: Any) -> tuple[int, int, int, int] | None:
-    keys = (
-        "openslide.bounds-x",
-        "openslide.bounds-y",
-        "openslide.bounds-width",
-        "openslide.bounds-height",
+def _bounds(
+    properties: Mapping[str, object], errors: dict[str, str]
+) -> tuple[int, int, int, int] | None:
+    x, y, width, height = (
+        _parse_number(properties.get(key), int, key, errors) for key in _BOUNDS_KEYS
     )
-    values = tuple(_optional_int(properties.get(key)) for key in keys)
-    if any(value is None for value in values):
+    if x is None or y is None or width is None or height is None:
         return None
-    return values  # type: ignore[return-value]
+    return x, y, width, height
 
 
 def _flatten_mapping(value: Any, prefix: str = "") -> dict[str, Any]:
@@ -115,20 +114,22 @@ def _flatten_mapping(value: Any, prefix: str = "") -> dict[str, Any]:
     return result
 
 
-def _cucim_bounds(metadata_value: Any) -> tuple[int, int, int, int] | None:
+def _cucim_bounds(
+    metadata_value: object, errors: dict[str, str]
+) -> tuple[int, int, int, int] | None:
     flattened = _flatten_mapping(metadata_value)
-    suffixes = ("bounds-x", "bounds-y", "bounds-width", "bounds-height")
-    values: list[int | None] = []
-    for suffix in suffixes:
-        matches = [
-            value
-            for key, value in flattened.items()
-            if key.endswith(suffix) or key.endswith(suffix.replace("-", "_"))
-        ]
-        values.append(_optional_int(matches[0]) if matches else None)
-    if any(value is None for value in values):
-        return None
-    return tuple(values)  # type: ignore[return-value]
+    properties = {
+        suffix: next(
+            (
+                value
+                for key, value in flattened.items()
+                if key.replace("_", "-").rsplit(".", 1)[-1] == suffix
+            ),
+            None,
+        )
+        for suffix in _BOUNDS_KEYS
+    }
+    return _bounds(properties, errors)
 
 
 def _icc_observation(value: Any) -> dict[str, Any]:
@@ -149,11 +150,7 @@ def _cucim_icc(metadata_value: Any) -> dict[str, Any]:
         if "icc" in key or "color_profile" in key
     }
     byte_value = next(
-        (
-            value
-            for value in matches.values()
-            if isinstance(value, (bytes, bytearray))
-        ),
+        (value for value in matches.values() if isinstance(value, (bytes, bytearray))),
         None,
     )
     result = _icc_observation(byte_value)
@@ -161,11 +158,11 @@ def _cucim_icc(metadata_value: Any) -> dict[str, Any]:
     return result
 
 
-def _array_shape(array: Any) -> tuple[int, ...]:
-    return tuple(int(value) for value in array.shape)
+def _array_shape(array: NDArray[np.uint8]) -> tuple[int, ...]:
+    return tuple(int(dimension) for dimension in array.shape)
 
 
-def _normalize_array(array: Any) -> Any:
+def _normalize_array(array: NDArray[np.uint8]) -> NDArray[np.uint8]:
     if array.ndim == 4 and array.shape[0] == 1:
         array = array[0]
     if array.ndim != 3 or array.shape[2] not in (3, 4):
@@ -176,7 +173,7 @@ def _normalize_array(array: Any) -> Any:
 
 
 def _pixel_agreement(
-    np: Any, openslide_rgba: Any, cucim_pixels: Any
+    openslide_rgba: NDArray[np.uint8], cucim_pixels: NDArray[np.uint8]
 ) -> dict[str, Any]:
     openslide_rgba = _normalize_array(openslide_rgba)
     cucim_pixels = _normalize_array(cucim_pixels)
@@ -206,7 +203,7 @@ def _pixel_agreement(
 
 
 def _alpha_agreement(
-    np: Any, openslide_rgba: Any, cucim_pixels: Any
+    openslide_rgba: NDArray[np.uint8], cucim_pixels: NDArray[np.uint8]
 ) -> dict[str, Any]:
     openslide_rgba = _normalize_array(openslide_rgba)
     cucim_pixels = _normalize_array(cucim_pixels)
@@ -231,45 +228,61 @@ def _alpha_agreement(
     }
 
 
-def _outside_rgb_zero(np: Any, openslide_rgba: Any, cucim_pixels: Any) -> bool:
+def _outside_rgb_zero(
+    openslide_rgba: NDArray[np.uint8], cucim_pixels: NDArray[np.uint8]
+) -> bool:
     openslide_rgba = _normalize_array(openslide_rgba)
     cucim_pixels = _normalize_array(cucim_pixels)
     if openslide_rgba.shape[:2] != cucim_pixels.shape[:2]:
         return False
     outside = openslide_rgba[:, :, 3] == 0
-    return bool(outside.any()) and bool(
-        (cucim_pixels[:, :, :3][outside] == 0).all()
-    )
+    return bool(outside.any()) and bool((cucim_pixels[:, :, :3][outside] == 0).all())
 
 
-def _read_cucim_region(
-    cupy: Any, image: Any, location: tuple[int, int], size: int
-) -> tuple[Any, bool]:
-    region = image.read_region(
+def _read_region(image: Any, location: tuple[int, int], size: int) -> Any:
+    return image.read_region(
         location=location,
         size=(size, size),
         level=0,
         device="cuda",
     )
-    device_resident = hasattr(region, "__cuda_array_interface__")
+
+
+def _copy_pixels(cupy: Any, region: Any) -> tuple[NDArray[np.uint8], bool]:
+    """Inspect residency before converting the reader's return value."""
+    if not hasattr(region, "__cuda_array_interface__"):
+        return np.asarray(region), False
     array = cupy.asarray(region)
     cupy.cuda.get_current_stream().synchronize()
-    device_resident = device_resident or hasattr(
-        array, "__cuda_array_interface__"
-    )
-    return cupy.asnumpy(array), device_resident
+    return cupy.asnumpy(array), True
+
+
+def _read_cucim_region(
+    cupy: Any, image: Any, location: tuple[int, int], size: int
+) -> tuple[NDArray[np.uint8], bool]:
+    return _copy_pixels(cupy, _read_region(image, location, size))
 
 
 def _time_readers(
     cupy: Any,
-    slide: Any,
+    slide: OpenSlide,
     image: Any,
     location: tuple[int, int],
     size: int,
     repetitions: int,
 ) -> dict[str, Any]:
+    """Measure synchronized GPU reads without the comparison's host copy."""
+
+    def timed_cuda_read() -> float:
+        started = time.perf_counter()
+        region = _read_region(image, location, size)
+        cupy.cuda.runtime.deviceSynchronize()
+        seconds = time.perf_counter() - started
+        del region
+        return seconds
+
     slide.read_region(location, 0, (size, size))
-    _read_cucim_region(cupy, image, location, size)
+    timed_cuda_read()
     openslide_seconds: list[float] = []
     cucim_seconds: list[float] = []
     for _ in range(repetitions):
@@ -277,25 +290,19 @@ def _time_readers(
         slide.read_region(location, 0, (size, size))
         openslide_seconds.append(time.perf_counter() - started)
 
-        started = time.perf_counter()
-        _read_cucim_region(cupy, image, location, size)
-        cucim_seconds.append(time.perf_counter() - started)
+        cucim_seconds.append(timed_cuda_read())
     return {
         "warmup_repetitions": 1,
         "measured_repetitions": repetitions,
-        "openslide_median_milliseconds": 1000
-        * statistics.median(openslide_seconds),
-        "cucim_cuda_median_milliseconds": 1000
-        * statistics.median(cucim_seconds),
+        "openslide_median_milliseconds": 1000 * statistics.median(openslide_seconds),
+        "cucim_cuda_median_milliseconds": 1000 * statistics.median(cucim_seconds),
     }
 
 
 def _associated_observations(
-    np: Any, cupy: Any, slide: Any, image: Any, tolerance: int
+    cupy: Any, slide: OpenSlide, image: Any, tolerance: int
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    openslide_names = tuple(
-        sorted(str(name) for name in slide.associated_images)
-    )
+    openslide_names = tuple(sorted(str(name) for name in slide.associated_images))
     cucim_names = tuple(sorted(str(name) for name in image.associated_images))
     observations: dict[str, Any] = {}
     pixels_pass = True
@@ -304,20 +311,15 @@ def _associated_observations(
         openslide_pixels = np.asarray(openslide_image.convert("RGBA"))
         record: dict[str, Any] = {
             "openslide_shape": _array_shape(openslide_pixels),
-            "openslide_icc": _icc_observation(
-                openslide_image.info.get("icc_profile")
-            ),
+            "openslide_icc": _icc_observation(openslide_image.info.get("icc_profile")),
         }
         try:
             cucim_image = image.associated_image(name, device="cuda")
-            cucim_array = cupy.asarray(cucim_image)
-            cupy.cuda.get_current_stream().synchronize()
-            cucim_pixels = cupy.asnumpy(cucim_array)
-            record["cucim_cuda_resident"] = hasattr(
-                cucim_array, "__cuda_array_interface__"
-            )
+            cucim_pixels, resident = _copy_pixels(cupy, cucim_image)
+            record["cucim_cuda_resident"] = resident
+            record["cucim_icc"] = _cucim_icc(cucim_image.metadata)
             cucim_pixels = _normalize_array(cucim_pixels)
-            agreement = _pixel_agreement(np, openslide_pixels, cucim_pixels)
+            agreement = _pixel_agreement(openslide_pixels, cucim_pixels)
             record["cucim_shape"] = _array_shape(cucim_pixels)
             record["pixel_agreement"] = agreement
             pixels_pass = pixels_pass and bool(
@@ -347,9 +349,7 @@ def _inspect_tiff(tifffile: Any, path: Path) -> dict[str, Any]:
         with tifffile.TiffFile(path) as source:
             page = source.pages[0]
             orientation = page.tags.get("Orientation")
-            icc = page.tags.get("InterColorProfile") or page.tags.get(
-                "ICCProfile"
-            )
+            icc = page.tags.get("InterColorProfile") or page.tags.get("ICCProfile")
             return {
                 "primary_ifd_dimensions": (
                     int(page.imagewidth),
@@ -369,8 +369,260 @@ def _inspect_tiff(tifffile: Any, path: Path) -> dict[str, Any]:
         return {"error": str(error)}
 
 
+def _check_metadata(
+    slide: OpenSlide,
+    image: Any,
+    result: dict[str, Any],
+    checks: list[dict[str, Any]],
+) -> None:
+    openslide_dimensions = tuple(
+        (int(width), int(height)) for width, height in slide.level_dimensions
+    )
+    openslide_downsamples = tuple(float(value) for value in slide.level_downsamples)
+    openslide_errors: dict[str, str] = {}
+    cucim_errors: dict[str, str] = {}
+    mpp_x, mpp_y = (
+        _parse_number(slide.properties.get(key), float, key, openslide_errors)
+        for key in ("openslide.mpp-x", "openslide.mpp-y")
+    )
+    openslide_mpp = mpp_x, mpp_y
+    openslide_bounds = _bounds(
+        {key: slide.properties.get(f"openslide.{key}") for key in _BOUNDS_KEYS},
+        openslide_errors,
+    )
+    openslide_icc = _icc_observation(
+        slide.read_region((0, 0), 0, (1, 1)).info.get("icc_profile")
+    )
+
+    resolutions = image.resolutions
+    cucim_dimensions = tuple(
+        (int(value[0]), int(value[1])) for value in resolutions["level_dimensions"]
+    )
+    cucim_downsamples = tuple(
+        float(value) for value in resolutions["level_downsamples"]
+    )
+    spacing = image.spacing("XY")
+    cucim_mpp = (
+        _parse_number(next(iter(spacing), None), float, "mpp-x", cucim_errors),
+        _parse_number(
+            spacing[1] if len(spacing) > 1 else None, float, "mpp-y", cucim_errors
+        ),
+    )
+    metadata_value = image.metadata
+    cucim_bounds = _cucim_bounds(metadata_value, cucim_errors)
+    cucim_icc = _cucim_icc(metadata_value)
+
+    result["openslide"] = {
+        "vendor": slide.properties.get("openslide.vendor"),
+        "level_dimensions": openslide_dimensions,
+        "level_downsamples": openslide_downsamples,
+        "mpp": openslide_mpp,
+        "bounds": openslide_bounds,
+        "icc": openslide_icc,
+        "invalid_numeric_metadata": openslide_errors,
+    }
+    result["cucim"] = {
+        "level_dimensions": cucim_dimensions,
+        "level_downsamples": cucim_downsamples,
+        "mpp": cucim_mpp,
+        "bounds": cucim_bounds,
+        "direction": image.direction,
+        "origin": image.origin,
+        "icc": cucim_icc,
+        "invalid_numeric_metadata": cucim_errors,
+    }
+
+    checks.append(
+        _check(
+            "primary_image_selection",
+            openslide_dimensions[0] == cucim_dimensions[0],
+            openslide=openslide_dimensions[0],
+            cucim=cucim_dimensions[0],
+        )
+    )
+    checks.append(
+        _check(
+            "pyramid_dimensions_and_downsamples",
+            _pyramid_matches(
+                openslide_dimensions,
+                cucim_dimensions,
+                openslide_downsamples,
+                cucim_downsamples,
+            ),
+            openslide_dimensions=openslide_dimensions,
+            cucim_dimensions=cucim_dimensions,
+            openslide_downsamples=openslide_downsamples,
+            cucim_downsamples=cucim_downsamples,
+        )
+    )
+    checks.append(
+        _check(
+            "mpp_x",
+            "openslide.mpp-x" not in openslide_errors
+            and "mpp-x" not in cucim_errors
+            and _close(openslide_mpp[0], cucim_mpp[0]),
+            openslide=openslide_mpp[0],
+            cucim=cucim_mpp[0],
+        )
+    )
+    checks.append(
+        _check(
+            "mpp_y",
+            "openslide.mpp-y" not in openslide_errors
+            and "mpp-y" not in cucim_errors
+            and _close(openslide_mpp[1], cucim_mpp[1]),
+            openslide=openslide_mpp[1],
+            cucim=cucim_mpp[1],
+        )
+    )
+    checks.append(
+        _check(
+            "bounds",
+            set(_BOUNDS_KEYS).isdisjoint(openslide_errors)
+            and set(_BOUNDS_KEYS).isdisjoint(cucim_errors)
+            and openslide_bounds == cucim_bounds,
+            openslide=openslide_bounds,
+            cucim=cucim_bounds,
+        )
+    )
+    checks.append(
+        _check(
+            "icc_profile_exposure",
+            openslide_icc["sha256"] == cucim_icc["sha256"],
+            openslide=openslide_icc,
+            cucim=cucim_icc,
+        )
+    )
+
+
+def _check_regions(
+    cupy: Any,
+    slide: OpenSlide,
+    image: Any,
+    result: dict[str, Any],
+    checks: list[dict[str, Any]],
+    region_size: int,
+    tolerance: int,
+) -> tuple[tuple[int, int], int]:
+    width, height = (int(dimension) for dimension in slide.dimensions)
+    size = min(region_size, width, height)
+    center = (max(0, (width - size) // 2), max(0, (height - size) // 2))
+    openslide_center = np.asarray(
+        slide.read_region(center, 0, (size, size)).convert("RGBA")
+    )
+    cucim_center, center_device = _read_cucim_region(cupy, image, center, size)
+    center_pixels = _pixel_agreement(openslide_center, cucim_center)
+    center_alpha = _alpha_agreement(openslide_center, cucim_center)
+
+    edge = (max(0, width - size // 2), max(0, height - size // 2))
+    openslide_edge = np.asarray(
+        slide.read_region(edge, 0, (size, size)).convert("RGBA")
+    )
+    edge_pixels: dict[str, Any]
+    try:
+        cucim_edge, edge_device = _read_cucim_region(cupy, image, edge, size)
+        edge_pixels = _pixel_agreement(openslide_edge, cucim_edge)
+        edge_alpha = _alpha_agreement(openslide_edge, cucim_edge)
+        outside_zero = _outside_rgb_zero(openslide_edge, cucim_edge)
+        edge_error = None
+    except (OSError, RuntimeError, ValueError) as error:
+        edge_device = False
+        edge_pixels = {
+            "comparable": False,
+            "reason": "cuCIM read failed",
+        }
+        edge_alpha = {
+            "comparable": False,
+            "reason": "cuCIM read failed",
+        }
+        outside_zero = False
+        edge_error = str(error)
+
+    result["regions"] = {
+        "center": {
+            "location": center,
+            "size": size,
+            "pixel_agreement": center_pixels,
+            "alpha": center_alpha,
+        },
+        "edge": {
+            "location": edge,
+            "size": size,
+            "pixel_agreement": edge_pixels,
+            "alpha": edge_alpha,
+            "outside_rgb_zero": outside_zero,
+            "cucim_error": edge_error,
+        },
+    }
+    checks.append(
+        _check(
+            "cuda_residency",
+            center_device and edge_device,
+            center=center_device,
+            edge=edge_device,
+        )
+    )
+    checks.append(
+        _check(
+            "pixel_tolerance",
+            bool(
+                center_pixels.get("comparable")
+                and center_pixels["maximum_absolute_error"] <= tolerance
+            ),
+            tolerance=tolerance,
+            **center_pixels,
+        )
+    )
+    checks.append(
+        _check(
+            "edge_tiles",
+            bool(
+                edge_pixels.get("comparable")
+                and edge_pixels["maximum_absolute_error"] <= tolerance
+                and outside_zero
+            ),
+            tolerance=tolerance,
+            outside_rgb_zero=outside_zero,
+            cucim_error=edge_error,
+            pixel_agreement=edge_pixels,
+        )
+    )
+    alpha_exact = bool(center_alpha.get("exact") and edge_alpha.get("exact"))
+    checks.append(
+        _check(
+            "alpha_behavior",
+            alpha_exact,
+            center=center_alpha,
+            edge=edge_alpha,
+        )
+    )
+
+    orientation = result["tiff"].get("orientation")
+    identity_direction = image.direction == [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]
+    orientation_pass = None
+    if orientation == 1:
+        orientation_pass = identity_direction
+    elif orientation is not None:
+        orientation_pass = bool(
+            center_pixels.get("comparable")
+            and center_pixels["maximum_absolute_error"] <= tolerance
+        )
+    checks.append(
+        _check(
+            "orientation",
+            orientation_pass,
+            tiff_orientation=orientation,
+            cucim_direction=image.direction,
+        )
+    )
+    return center, size
+
+
 def _probe_fixture(
-    np: Any,
     cupy: Any,
     openslide: Any,
     tifffile: Any,
@@ -383,9 +635,7 @@ def _probe_fixture(
     path = root / member["path"]
     actual_bytes = path.stat().st_size
     actual_sha256 = _sha256(path)
-    integrity = (
-        actual_bytes == member["bytes"] and actual_sha256 == member["sha256"]
-    )
+    integrity = actual_bytes == member["bytes"] and actual_sha256 == member["sha256"]
     if not integrity:
         raise RuntimeError(f"fixture integrity check failed: {path}")
 
@@ -402,241 +652,16 @@ def _probe_fixture(
     checks: list[dict[str, Any]] = result["checks"]
 
     with openslide.OpenSlide(path) as slide:
-        from cucim import CuImage
+        from cucim.clara import CuImage
 
         image = CuImage(str(path))
         try:
-            openslide_dimensions = tuple(
-                (int(width), int(height))
-                for width, height in slide.level_dimensions
+            _check_metadata(slide, image, result, checks)
+            center, size = _check_regions(
+                cupy, slide, image, result, checks, region_size, tolerance
             )
-            openslide_downsamples = tuple(
-                float(value) for value in slide.level_downsamples
-            )
-            openslide_mpp = (
-                _optional_float(slide.properties.get("openslide.mpp-x")),
-                _optional_float(slide.properties.get("openslide.mpp-y")),
-            )
-            openslide_bounds = _bounds(slide.properties)
-            openslide_icc = _icc_observation(
-                slide.read_region((0, 0), 0, (1, 1)).info.get("icc_profile")
-            )
-
-            resolutions = image.resolutions
-            cucim_dimensions = tuple(
-                (int(value[0]), int(value[1]))
-                for value in resolutions["level_dimensions"]
-            )
-            cucim_downsamples = tuple(
-                float(value) for value in resolutions["level_downsamples"]
-            )
-            spacing = tuple(float(value) for value in image.spacing("XY"))
-            cucim_mpp = (
-                spacing[0] if len(spacing) > 0 else None,
-                spacing[1] if len(spacing) > 1 else None,
-            )
-            metadata_value = image.metadata
-            cucim_bounds = _cucim_bounds(metadata_value)
-            cucim_icc = _cucim_icc(metadata_value)
-
-            result["openslide"] = {
-                "vendor": slide.properties.get("openslide.vendor"),
-                "level_dimensions": openslide_dimensions,
-                "level_downsamples": openslide_downsamples,
-                "mpp": openslide_mpp,
-                "bounds": openslide_bounds,
-                "icc": openslide_icc,
-            }
-            result["cucim"] = {
-                "level_dimensions": cucim_dimensions,
-                "level_downsamples": cucim_downsamples,
-                "mpp": cucim_mpp,
-                "bounds": cucim_bounds,
-                "direction": image.direction,
-                "origin": image.origin,
-                "icc": cucim_icc,
-            }
-
-            checks.append(
-                _check(
-                    "primary_image_selection",
-                    openslide_dimensions[0] == cucim_dimensions[0],
-                    openslide=openslide_dimensions[0],
-                    cucim=cucim_dimensions[0],
-                )
-            )
-            checks.append(
-                _check(
-                    "pyramid_dimensions_and_downsamples",
-                    _pyramid_matches(
-                        openslide_dimensions,
-                        cucim_dimensions,
-                        openslide_downsamples,
-                        cucim_downsamples,
-                    ),
-                    openslide_dimensions=openslide_dimensions,
-                    cucim_dimensions=cucim_dimensions,
-                    openslide_downsamples=openslide_downsamples,
-                    cucim_downsamples=cucim_downsamples,
-                )
-            )
-            checks.append(
-                _check(
-                    "mpp_x",
-                    _close(openslide_mpp[0], cucim_mpp[0]),
-                    openslide=openslide_mpp[0],
-                    cucim=cucim_mpp[0],
-                )
-            )
-            checks.append(
-                _check(
-                    "mpp_y",
-                    _close(openslide_mpp[1], cucim_mpp[1]),
-                    openslide=openslide_mpp[1],
-                    cucim=cucim_mpp[1],
-                )
-            )
-            checks.append(
-                _check(
-                    "bounds",
-                    openslide_bounds == cucim_bounds,
-                    openslide=openslide_bounds,
-                    cucim=cucim_bounds,
-                )
-            )
-            checks.append(
-                _check(
-                    "icc_profile_exposure",
-                    openslide_icc["present"] == cucim_icc["present"],
-                    openslide=openslide_icc,
-                    cucim=cucim_icc,
-                )
-            )
-
-            width, height = openslide_dimensions[0]
-            size = min(region_size, width, height)
-            center = (max(0, (width - size) // 2), max(0, (height - size) // 2))
-            openslide_center = np.asarray(
-                slide.read_region(center, 0, (size, size)).convert("RGBA")
-            )
-            cucim_center, center_device = _read_cucim_region(
-                cupy, image, center, size
-            )
-            center_pixels = _pixel_agreement(np, openslide_center, cucim_center)
-            center_alpha = _alpha_agreement(np, openslide_center, cucim_center)
-
-            edge = (max(0, width - size // 2), max(0, height - size // 2))
-            openslide_edge = np.asarray(
-                slide.read_region(edge, 0, (size, size)).convert("RGBA")
-            )
-            try:
-                cucim_edge, edge_device = _read_cucim_region(
-                    cupy, image, edge, size
-                )
-                edge_pixels = _pixel_agreement(np, openslide_edge, cucim_edge)
-                edge_alpha = _alpha_agreement(np, openslide_edge, cucim_edge)
-                outside_zero = _outside_rgb_zero(np, openslide_edge, cucim_edge)
-                edge_error = None
-            except (OSError, RuntimeError, ValueError) as error:
-                cucim_edge = None
-                edge_device = False
-                edge_pixels = {
-                    "comparable": False,
-                    "reason": "cuCIM read failed",
-                }
-                edge_alpha = {
-                    "comparable": False,
-                    "reason": "cuCIM read failed",
-                }
-                outside_zero = False
-                edge_error = str(error)
-
-            result["regions"] = {
-                "center": {
-                    "location": center,
-                    "size": size,
-                    "pixel_agreement": center_pixels,
-                    "alpha": center_alpha,
-                },
-                "edge": {
-                    "location": edge,
-                    "size": size,
-                    "pixel_agreement": edge_pixels,
-                    "alpha": edge_alpha,
-                    "outside_rgb_zero": outside_zero,
-                    "cucim_error": edge_error,
-                },
-            }
-            checks.append(
-                _check(
-                    "cuda_residency",
-                    center_device and edge_device,
-                    center=center_device,
-                    edge=edge_device,
-                )
-            )
-            checks.append(
-                _check(
-                    "pixel_tolerance",
-                    bool(
-                        center_pixels.get("comparable")
-                        and center_pixels["maximum_absolute_error"] <= tolerance
-                    ),
-                    tolerance=tolerance,
-                    **center_pixels,
-                )
-            )
-            checks.append(
-                _check(
-                    "edge_tiles",
-                    bool(
-                        edge_pixels.get("comparable")
-                        and edge_pixels["maximum_absolute_error"] <= tolerance
-                        and outside_zero
-                    ),
-                    tolerance=tolerance,
-                    outside_rgb_zero=outside_zero,
-                    cucim_error=edge_error,
-                    pixel_agreement=edge_pixels,
-                )
-            )
-            alpha_exact = bool(
-                center_alpha.get("exact") and edge_alpha.get("exact")
-            )
-            checks.append(
-                _check(
-                    "alpha_behavior",
-                    alpha_exact,
-                    center=center_alpha,
-                    edge=edge_alpha,
-                )
-            )
-
-            orientation = result["tiff"].get("orientation")
-            identity_direction = image.direction == [
-                [1.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0, 1.0],
-            ]
-            orientation_pass = (
-                identity_direction
-                if orientation == 1
-                else bool(
-                    center_pixels.get("comparable")
-                    and center_pixels["maximum_absolute_error"] <= tolerance
-                )
-            )
-            checks.append(
-                _check(
-                    "orientation",
-                    orientation_pass,
-                    tiff_orientation=orientation,
-                    cucim_direction=image.direction,
-                )
-            )
-
             associated, associated_checks = _associated_observations(
-                np, cupy, slide, image, tolerance
+                cupy, slide, image, tolerance
             )
             result["associated_images"] = associated
             checks.append(
@@ -670,9 +695,7 @@ def _probe_fixture(
 
 def _cpu_model() -> str:
     try:
-        for line in (
-            Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines()
-        ):
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
             if line.startswith("model name"):
                 return line.split(":", 1)[1].strip()
     except OSError:
@@ -682,9 +705,7 @@ def _cpu_model() -> str:
 
 def _memory_bytes() -> int | None:
     try:
-        for line in (
-            Path("/proc/meminfo").read_text(encoding="utf-8").splitlines()
-        ):
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
             if line.startswith("MemTotal:"):
                 return int(line.split()[1]) * 1024
     except OSError:
@@ -702,7 +723,7 @@ def _nvidia_driver_version() -> str | None:
     except (OSError, IndexError):
         return None
     match = re.search(r"\s{2,}(\d+\.\d+(?:\.\d+)?)\s", first_line)
-    return match.group(1) if match else first_line
+    return str(match[1]) if match else first_line
 
 
 def _environment(
@@ -733,9 +754,7 @@ def _environment(
             "compute_capability": f"{gpu_property('major')}.{gpu_property('minor')}",
             "memory_bytes": int(gpu_property("totalGlobalMem")),
             "driver_version": _nvidia_driver_version(),
-            "cuda_driver_api_version": str(
-                cupy.cuda.runtime.driverGetVersion()
-            ),
+            "cuda_driver_api_version": str(cupy.cuda.runtime.driverGetVersion()),
             "cuda_runtime_version": str(cupy.cuda.runtime.runtimeGetVersion()),
         },
         "dependencies": {
@@ -745,26 +764,18 @@ def _environment(
                 "__version__",
                 _package_version("cucim", "cucim-cu12", "cucim-cu13"),
             ),
-            "cucim_source_commit": os.environ.get(
-                "CUCIM_CONFORMANCE_SOURCE_COMMIT"
-            )
+            "cucim_source_commit": os.environ.get("CUCIM_CONFORMANCE_SOURCE_COMMIT")
             or getattr(cucim, "__git_commit__", None),
-            "cucim_embedded_source_commit": getattr(
-                cucim, "__git_commit__", None
-            ),
+            "cucim_embedded_source_commit": getattr(cucim, "__git_commit__", None),
             "cupy": cupy.__version__,
             "nvimagecodec": _package_version(
                 "nvidia-nvimgcodec-cu12", "nvidia-nvimgcodec-cu13"
             ),
-            "nvjpeg": _package_version(
-                "nvidia-nvjpeg-cu12", "nvidia-nvjpeg-cu13"
-            ),
+            "nvjpeg": _package_version("nvidia-nvjpeg-cu12", "nvidia-nvjpeg-cu13"),
             "nvjpeg2000": _package_version(
                 "nvidia-nvjpeg2k-cu12", "nvidia-nvjpeg2k-cu13"
             ),
-            "nvtiff": _package_version(
-                "nvidia-nvtiff-cu12", "nvidia-nvtiff-cu13"
-            ),
+            "nvtiff": _package_version("nvidia-nvtiff-cu12", "nvidia-nvtiff-cu13"),
             "nvcomp": _package_version(
                 "nvidia-libnvcomp-cu12", "nvidia-libnvcomp-cu13"
             ),
@@ -785,24 +796,22 @@ def run(
     tolerance: int,
 ) -> dict[str, Any]:
     if os.environ.get("ENABLE_CUSLIDE2") != "1":
-        raise RuntimeError(
-            "set ENABLE_CUSLIDE2=1 so this suite exercises cuslide2"
-        )
+        raise RuntimeError("set ENABLE_CUSLIDE2=1 so this suite exercises cuslide2")
 
     import cupy
-    import numpy
     import openslide
     import tifffile
 
     import cucim
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema_version") != FIXTURE_SCHEMA:
+        raise ValueError("unsupported fixture manifest")
     members = [
         member for source in manifest["sources"] for member in source["members"]
     ] + manifest["generated"]
     fixtures = [
         _probe_fixture(
-            numpy,
             cupy,
             openslide,
             tifffile,
@@ -815,9 +824,7 @@ def run(
         for member in members
     ]
     failed_checks = sum(
-        check["status"] == "fail"
-        for fixture in fixtures
-        for check in fixture["checks"]
+        check["status"] == "fail" for fixture in fixtures for check in fixture["checks"]
     )
     return {
         "schema_version": "cucim-wsi-conformance-report-v1",
@@ -826,6 +833,7 @@ def run(
             "path": str(manifest_path),
             "sha256": _sha256(manifest_path),
             "schema_version": manifest["schema_version"],
+            "sources": manifest["sources"],
         },
         "environment": _environment(cucim, cupy, openslide, tifffile),
         "method": {
@@ -834,7 +842,8 @@ def run(
             "region_size": region_size,
             "timing": (
                 "time.perf_counter wall time; one warm-up and median of measured "
-                "repetitions; cuCIM synchronized after every CUDA read; OpenSlide "
+                "repetitions; cuCIM synchronized after every CUDA read without copying "
+                "the output to host; OpenSlide "
                 "measured first; ordinary filesystem I/O with warm OS cache; no GDS"
             ),
         },
@@ -845,13 +854,11 @@ def run(
             "cuCIM does not expose the nvImageCodec plugin selected for an individual read.",
             "The public corpus is intentionally small and does not represent clinical diversity.",
             "ICC checks cover profile exposure and associated-image profiles, not color-managed rendering.",
-            "Bounds are compared only when exposed through each reader's public metadata API.",
+            "Bounds checks compare the presence and values of public metadata fields.",
         ],
         "summary": {
             "fixtures": len(fixtures),
-            "conformant_fixtures": sum(
-                fixture["conformant"] for fixture in fixtures
-            ),
+            "conformant_fixtures": sum(fixture["conformant"] for fixture in fixtures),
             "failed_checks": failed_checks,
         },
         "fixtures": fixtures,
@@ -861,9 +868,7 @@ def run(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
-    parser.add_argument(
-        "--fixture-root", type=Path, default=DEFAULT_FIXTURE_ROOT
-    )
+    parser.add_argument("--fixture-root", type=Path, default=DEFAULT_FIXTURE_ROOT)
     parser.add_argument("--implementation-label", required=True)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--region-size", type=int, default=256)

@@ -23,11 +23,8 @@ DEFAULT_DESTINATION = HERE / "data"
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as source:
-        while block := source.read(1024 * 1024):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def verify(path: Path, member: dict[str, Any]) -> None:
@@ -46,12 +43,16 @@ def verify(path: Path, member: dict[str, Any]) -> None:
 
 
 def _download(url: str, destination: Path) -> None:
-    request = urllib.request.Request(
+    if not url.startswith("https://"):
+        raise ValueError(f"fixture URL must use HTTPS: {url}")
+    request = urllib.request.Request(  # noqa: S310
         url, headers={"User-Agent": "cucim-conformance/1"}
     )
-    with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310
-        with destination.open("wb") as output:
-            shutil.copyfileobj(response, output, length=1024 * 1024)
+    with (
+        urllib.request.urlopen(request, timeout=120) as response,  # noqa: S310
+        destination.open("wb") as output,
+    ):
+        shutil.copyfileobj(response, output, length=1024 * 1024)
 
 
 def _extract_selected(
@@ -96,9 +97,7 @@ def acquire(manifest_path: Path, destination: Path) -> None:
         else:
             continue
 
-        with tempfile.TemporaryDirectory(
-            prefix="cucim-wsi-fixtures-"
-        ) as temporary:
+        with tempfile.TemporaryDirectory(prefix="cucim-wsi-fixtures-") as temporary:
             download = Path(temporary) / "download"
             _download(source["url"], download)
             if source["url"].endswith(".tar"):
@@ -108,9 +107,7 @@ def acquire(manifest_path: Path, destination: Path) -> None:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(download, target)
             else:
-                raise RuntimeError(
-                    "a non-archive source must have exactly one member"
-                )
+                raise RuntimeError("a non-archive source must have exactly one member")
 
         for member in members:
             verify(destination / member["path"], member)

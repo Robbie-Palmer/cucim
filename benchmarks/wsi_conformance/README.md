@@ -31,22 +31,22 @@ No fixture binary is checked into Git.
 Acquire all fixtures into the ignored local data directory:
 
 ```bash
-python benchmarks/cucim_wsi_conformance/fetch_fixtures.py
+python benchmarks/wsi_conformance/fetch_fixtures.py
 ```
 
 ## Run released cuCIM and current main separately
 
 Run each implementation in a clean environment and give it an unambiguous
-label. The test dependencies in `python/cucim/pyproject.toml` provide NumPy,
-OpenSlide Python, and tifffile; the OpenSlide shared library must also be
-installed. Set `ENABLE_CUSLIDE2=1` explicitly.
+label. Use Python 3.12 or newer. The test dependencies in
+`python/cucim/pyproject.toml` provide NumPy, OpenSlide Python, and tifffile.
+Install the OpenSlide shared library and set `ENABLE_CUSLIDE2=1` explicitly.
 
 For the released baseline:
 
 ```bash
-ENABLE_CUSLIDE2=1 python benchmarks/cucim_wsi_conformance/conformance.py \
+ENABLE_CUSLIDE2=1 python benchmarks/wsi_conformance/conformance.py \
   --implementation-label released-v26.10.00 \
-  --output benchmarks/cucim_wsi_conformance/reports/released-v26.10.00.json
+  --output benchmarks/wsi_conformance/reports/released-v26.10.00.json
 ```
 
 For a source build from the checked-out main commit:
@@ -54,12 +54,12 @@ For a source build from the checked-out main commit:
 ```bash
 CUCIM_CONFORMANCE_SOURCE_COMMIT=$(git rev-parse HEAD) \
   ENABLE_CUSLIDE2=1 \
-  python benchmarks/cucim_wsi_conformance/conformance.py \
+  python benchmarks/wsi_conformance/conformance.py \
   --implementation-label current-main-$(git rev-parse --short=12 HEAD) \
-  --output benchmarks/cucim_wsi_conformance/reports/current-main.json
+  --output benchmarks/wsi_conformance/reports/current-main.json
 ```
 
-Follow `CONTRIBUTING.md` to build and install the checkout before the second
+Follow [`CONTRIBUTING.md`](../../CONTRIBUTING.md) to build and install the checkout before the second
 command. Keep the reports separate: the embedded cuCIM version and source
 commit (or the explicit source-build commit above) prevent a wheel result from
 being mistaken for a main result. Generated JSON reports are ignored by Git
@@ -74,7 +74,9 @@ runner errors.
 Each fixture report records and checks:
 
 - primary image selection, complete pyramid dimensions, and downsample values;
-- MPP X and Y independently, including the generated 0.25 × 0.5 fixture;
+- MPP X and Y independently, including the generated 0.25 × 0.5 fixture.
+  Malformed numeric metadata is recorded by field and fails the corresponding
+  MPP or bounds check;
 - standardized bounds and TIFF orientation/direction behavior;
 - slide and associated-image ICC profile exposure;
 - explicit versus implicit alpha behavior for interior and out-of-bounds reads;
@@ -89,10 +91,10 @@ compute capability, driver, CUDA runtime, cuCIM source revision, codec package
 versions, OpenSlide Python/library versions, tifffile, NumPy, and CuPy.
 
 Timing uses `time.perf_counter`, one warm-up, and the median of five measured
-reads. cuCIM's stream is synchronized after every CUDA read. OpenSlide is timed
-first, the OS cache is warm, storage is ordinary filesystem I/O, and no GDS path
-is used. These numbers are diagnostic single-region latency, not a throughput
-claim.
+reads. The CUDA device is synchronized after each cuCIM read. The device-to-host copy
+used for pixel comparisons is outside the timed interval. OpenSlide is timed
+first, the OS cache is warm, and reads use ordinary filesystem I/O without GDS.
+These numbers describe single-region latency.
 
 ## Limitations
 
@@ -105,7 +107,8 @@ claim.
   diversity.
 - CUDA-resident output proves the copy boundary, but cuCIM does not expose the
   selected nvImageCodec plugin and some codecs can still perform host work.
-- Bounds can only be compared when both public reader APIs expose them.
+- Bounds checks compare the availability and values of the fields exposed by
+  each reader.
 - ICC checks compare profile exposure and bytes; they do not perform a
   color-managed display transform.
 - Timings are warm-cache, serial, and machine-specific.
@@ -113,5 +116,5 @@ claim.
 Run the runner's focused contract tests with:
 
 ```bash
-python -m pytest benchmarks/cucim_wsi_conformance/tests
+python -m pytest benchmarks/wsi_conformance/tests
 ```
