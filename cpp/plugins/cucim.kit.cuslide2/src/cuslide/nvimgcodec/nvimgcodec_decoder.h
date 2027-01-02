@@ -1,10 +1,9 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#ifndef CUSLIDE2_NVIMGCODEC_DECODER_H
-#define CUSLIDE2_NVIMGCODEC_DECODER_H
+#pragma once
 
 #ifdef CUCIM_HAS_NVIMGCODEC
 #include <nvimgcodec.h>
@@ -26,7 +25,7 @@ struct IfdInfo;
 /**
  * Backend class that actually executed a decode.
  *
- * nvImageCodec 0.9 exposes backend filters and processing status, but does
+ * nvImageCodec exposes backend filters and processing status, but does
  * not expose the selected decoder plugin identifier after generic dispatch.
  * cuCIM therefore restricts each decode to one backend class and records that
  * class exactly; it never guesses the plugin identifier.
@@ -263,5 +262,3 @@ std::vector<BatchDecodeResult> wait_batch_decode(BatchDecodeState& state);
 #endif // CUCIM_HAS_NVIMGCODEC
 
 } // namespace cuslide2::nvimgcodec
-
-#endif // CUSLIDE2_NVIMGCODEC_DECODER_H

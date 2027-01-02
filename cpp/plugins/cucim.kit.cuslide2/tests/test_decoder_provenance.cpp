@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -78,7 +78,7 @@ TEST_CASE("provenance JSON preserves unknown backend and decoder failure", "[dec
     REQUIRE(samples.at(0).at("execution_detail") == "generic_dispatch_backend_not_exposed");
     REQUIRE(samples.at(0).at("failure_reason").is_null());
     REQUIRE(samples.at(0).at("plugin_id").is_null());
-    REQUIRE(samples.at(0).at("plugin_id_status") == "not_exposed_by_nvimagecodec_0_9");
+    REQUIRE(samples.at(0).at("plugin_id_status") == "not_exposed_by_nvimagecodec");
 
     REQUIRE(samples.at(1).at("execution") == "decoder_failure");
     REQUIRE(samples.at(1).at("processing_status") == "codec_unsupported");

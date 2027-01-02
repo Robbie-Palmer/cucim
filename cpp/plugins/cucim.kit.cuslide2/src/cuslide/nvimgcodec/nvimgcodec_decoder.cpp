@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -22,8 +22,9 @@
 #include <type_traits>
 #include <unistd.h>
 #include <mutex>
-#include <fmt/format.h>
+#include <format>
 #include <nlohmann/json.hpp>
+#include <cucim/util/print.h>
 
 #include <cucim/memory/memory_manager.h>
 
@@ -132,7 +133,7 @@ std::string processing_status_name(uint32_t status)
         break;
     }
 #endif
-    return fmt::format("status_{}", status);
+    return std::format("status_{}", status);
 }
 
 std::string decode_provenance_json(const std::vector<DecodeProvenance>& samples, size_t cache_hits, size_t cache_misses)
@@ -161,7 +162,7 @@ std::string decode_provenance_json(const std::vector<DecodeProvenance>& samples,
         sample_json.push_back({
             { "codec", sample.codec },
             { "plugin_id", sample.plugin_id.empty() ? json(nullptr) : json(sample.plugin_id) },
-            { "plugin_id_status", sample.plugin_id.empty() ? "not_exposed_by_nvimagecodec_0_9" : "reported" },
+            { "plugin_id_status", sample.plugin_id.empty() ? "not_exposed_by_nvimagecodec" : "reported" },
             { "backend", decode_backend_name(sample.backend) },
             { "execution", decode_execution_name(sample.backend, sample.success) },
             { "execution_detail", sample.execution_detail.empty() ? json(nullptr) : json(sample.execution_detail) },
@@ -202,7 +203,7 @@ std::string decode_provenance_json(const std::vector<DecodeProvenance>& samples,
               { "compressed_tile_host_staging",
                 {
                     { "state", "unknown" },
-                    { "reason", "nvImageCodec 0.9 does not expose compressed-input staging provenance" },
+                    { "reason", "nvImageCodec does not expose compressed-input staging provenance" },
                 } },
           } },
     };
@@ -259,11 +260,28 @@ struct BatchDecodeStateImpl
     bool use_device_memory = false;
     bool owns_buffers = true;                         // false when caller provides output buffers
     cudaStream_t cuda_stream = nullptr;
+    bool scheduled = false;
+    bool completed = false;
+    nvimgcodecStatus_t wait_status = NVIMGCODEC_STATUS_SUCCESS;
+    cudaError_t stream_status = cudaSuccess;
+
+    bool wait_for_completion()
+    {
+        if (!completed)
+        {
+            wait_status = nvimgcodecFutureWaitForAll(future);
+            stream_status = use_device_memory ? cudaStreamSynchronize(cuda_stream) : cudaSuccess;
+            completed = wait_status == NVIMGCODEC_STATUS_SUCCESS && stream_status == cudaSuccess;
+        }
+        return completed;
+    }
 
     ~BatchDecodeStateImpl()
     {
         if (future)
         {
+            // A discarded prefetch can still be writing into a loader buffer.
+            wait_for_completion();
             nvimgcodecFutureDestroy(future);
             future = nullptr;
         }
@@ -306,7 +324,7 @@ BatchDecodeState& BatchDecodeState::operator=(BatchDecodeState&& other) noexcept
 
 bool BatchDecodeState::is_valid() const
 {
-    return impl && impl->future;
+    return impl && impl->scheduled && impl->future;
 }
 
 // RAII wrapper for nvimgcodecFuture_t
@@ -475,6 +493,7 @@ static DecodeBackend decode_backend_from_nvimgcodec(nvimgcodecBackendKind_t back
 }
 
 static DecoderChoice choose_decoder(NvImageCodecTiffParserManager& manager,
+                                    const IfdInfo& ifd_info,
                                     const nvimgcodecCodeStream_t* streams,
                                     const nvimgcodecImage_t* images,
                                     size_t sample_count,
@@ -496,6 +515,10 @@ static DecoderChoice choose_decoder(NvImageCodecTiffParserManager& manager,
     std::vector<bool> supported_by_any_backend(sample_count, false);
     for (const auto backend : candidates)
     {
+        if (backend == NVIMGCODEC_BACKEND_KIND_CPU_ONLY && !manager.allows_cpu_backend(ifd_info))
+        {
+            continue;
+        }
         nvimgcodecDecoder_t decoder = manager.get_backend_decoder(backend);
         if (!decoder)
         {
@@ -535,12 +558,12 @@ static DecoderChoice choose_decoder(NvImageCodecTiffParserManager& manager,
 
     // A heterogeneous batch may need multiple backend kinds. Preserve the
     // existing generic-dispatch behavior in that case, but mark provenance as
-    // unknown because nvImageCodec 0.9 cannot disclose its per-sample choice.
+    // unknown because nvImageCodec cannot disclose its per-sample choice.
     const bool all_supported_somewhere = std::all_of(
         supported_by_any_backend.begin(), supported_by_any_backend.end(), [](bool supported) { return supported; });
     if (!any_probe_completed || all_supported_somewhere)
     {
-        choice.decoder = manager.get_decoder();
+        choice.decoder = manager.get_decoder_for(ifd_info);
         choice.backend = DecodeBackend::kUnknown;
     }
     return choice;
@@ -600,13 +623,13 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
     if (!main_code_stream)
     {
         #ifdef DEBUG
-        fmt::print("❌ Invalid main_code_stream\n");
+        cucim::print("❌ Invalid main_code_stream\n");
         #endif
         return fail("invalid_main_codestream");
     }
 
     #ifdef DEBUG
-    fmt::print("🚀 Decoding IFD[{}] region: [{},{}] {}x{}, codec: {}\n",
+    cucim::print("🚀 Decoding IFD[{}] region: [{},{}] {}x{}, codec: {}\n",
               ifd_info.index, x, y, width, height, ifd_info.codec);
     #endif
 
@@ -618,7 +641,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         if (!manager.is_available())
         {
             #ifdef DEBUG
-            fmt::print("❌ nvImageCodec TIFF parser manager not initialized\n");
+            cucim::print("❌ nvImageCodec TIFF parser manager not initialized\n");
             #endif
             return fail("nvimagecodec_manager_unavailable");
         }
@@ -631,7 +654,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         bool target_is_cpu = (device_str.find("cpu") != std::string::npos);
 
         #ifdef DEBUG
-        fmt::print("  💡 Decoding with default decoder (output buffer: {})\n", target_is_cpu ? "host" : "device");
+        cucim::print("  💡 Decoding with default decoder (output buffer: {})\n", target_is_cpu ? "host" : "device");
         #endif
 
         // Step 1: Create view with ROI for this IFD
@@ -659,7 +682,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         if (status != NVIMGCODEC_STATUS_SUCCESS)
         {
             #ifdef DEBUG
-            fmt::print("❌ Failed to create ROI sub-stream (status: {})\n", static_cast<int>(status));
+            cucim::print("❌ Failed to create ROI sub-stream (status: {})\n", static_cast<int>(status));
             #endif
             return fail("roi_substream_creation_failed", static_cast<int>(status));
         }
@@ -683,7 +706,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         {
             buffer_kind = NVIMGCODEC_IMAGE_BUFFER_KIND_STRIDED_HOST;
             #ifdef DEBUG
-            fmt::print("  ⚠️  No GPU available, using CPU buffer\n");
+            cucim::print("  ⚠️  No GPU available, using CPU buffer\n");
             #endif
         }
 
@@ -739,7 +762,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
                 }
 
                 #ifdef DEBUG
-                fmt::print("  ℹ️  Caller buffer detected as {} memory\n",
+                cucim::print("  ℹ️  Caller buffer detected as {} memory\n",
                           use_device_memory ? "device" : "host");
                 #endif
             }
@@ -752,7 +775,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
             if (!decode_buffer.allocate(buffer_size, use_device_memory))
             {
                 #ifdef DEBUG
-                fmt::print("❌ Failed to allocate {} memory\n", use_device_memory ? "GPU" : "host");
+                cucim::print("❌ Failed to allocate {} memory\n", use_device_memory ? "GPU" : "host");
                 #endif
                 return fail("output_allocation_failed");
             }
@@ -770,7 +793,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         if (status != NVIMGCODEC_STATUS_SUCCESS)
         {
             #ifdef DEBUG
-            fmt::print("❌ Failed to create image object (status: {})\n", static_cast<int>(status));
+            cucim::print("❌ Failed to create image object (status: {})\n", static_cast<int>(status));
             #endif
             return fail("output_image_creation_failed", static_cast<int>(status));
         }
@@ -785,7 +808,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
 
         nvimgcodecCodeStream_t roi_stream_ptr = roi_stream.get();
         nvimgcodecImage_t image_ptr = image.get();
-        DecoderChoice decoder_choice = choose_decoder(manager, &roi_stream_ptr, &image_ptr, 1, decode_params);
+        DecoderChoice decoder_choice = choose_decoder(manager, ifd_info, &roi_stream_ptr, &image_ptr, 1, decode_params);
         if (provenance)
         {
             provenance->backend = decoder_choice.backend;
@@ -808,7 +831,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         if (status != NVIMGCODEC_STATUS_SUCCESS)
         {
             #ifdef DEBUG
-            fmt::print("❌ Failed to schedule decoding (status: {})\n", static_cast<int>(status));
+            cucim::print("❌ Failed to schedule decoding (status: {})\n", static_cast<int>(status));
             #endif
             return fail("decode_scheduling_failed", static_cast<int>(status));
         }
@@ -834,7 +857,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         if (status != NVIMGCODEC_STATUS_SUCCESS)
         {
             #ifdef DEBUG
-            fmt::print("❌ Failed to get processing status (status: {})\n", static_cast<int>(status));
+            cucim::print("❌ Failed to get processing status (status: {})\n", static_cast<int>(status));
             #endif
             return fail("processing_status_query_failed", static_cast<int>(status));
         }
@@ -859,7 +882,7 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
         if (decode_status != NVIMGCODEC_PROCESSING_STATUS_SUCCESS)
         {
             #ifdef DEBUG
-            fmt::print("❌ Decoding failed (status: {})\n", static_cast<int>(decode_status));
+            cucim::print("❌ Decoding failed (status: {})\n", static_cast<int>(decode_status));
             #endif
             return fail("decoder_processing_failed", NVIMGCODEC_STATUS_SUCCESS, decode_status);
         }
@@ -880,9 +903,9 @@ bool decode_ifd_region_nvimgcodec(const IfdInfo& ifd_info,
     catch (const std::exception& e)
     {
         #ifdef DEBUG
-        fmt::print("❌ Exception in ROI decoding: {}\n", e.what());
+        cucim::print("❌ Exception in ROI decoding: {}\n", e.what());
         #endif
-        return fail(fmt::format("exception: {}", e.what()));
+        return fail(std::format("exception: {}", e.what()));
     }
 }
 
@@ -919,13 +942,13 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
     if (!main_code_stream)
     {
         #ifdef DEBUG
-        fmt::print("❌ Batch decode: Invalid main_code_stream\n");
+        cucim::print("❌ Batch decode: Invalid main_code_stream\n");
         #endif
         return results;
     }
 
     #ifdef DEBUG
-    fmt::print("🚀 Batch decoding {} regions\n", batch_size);
+    cucim::print("🚀 Batch decoding {} regions\n", batch_size);
     #endif
 
     try
@@ -934,7 +957,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
         if (!manager.is_available())
         {
             #ifdef DEBUG
-            fmt::print("❌ Batch decode: nvImageCodec manager not initialized\n");
+            cucim::print("❌ Batch decode: nvImageCodec manager not initialized\n");
             #endif
             return results;
         }
@@ -965,7 +988,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
             buffer_kind = NVIMGCODEC_IMAGE_BUFFER_KIND_STRIDED_HOST;
             use_device_memory = false;
             #ifdef DEBUG
-            fmt::print("  ⚠️  No GPU available, using CPU buffers for batch\n");
+            cucim::print("  ⚠️  No GPU available, using CPU buffers for batch\n");
             #endif
         }
 
@@ -1008,7 +1031,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
             if (status != NVIMGCODEC_STATUS_SUCCESS)
             {
                 #ifdef DEBUG
-                fmt::print("  ⚠️  Failed to create ROI sub-stream for region {} (status: {})\n",
+                cucim::print("  ⚠️  Failed to create ROI sub-stream for region {} (status: {})\n",
                           i, static_cast<int>(status));
                 #endif
                 roi_streams.emplace_back(nullptr);
@@ -1018,7 +1041,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
             roi_streams.emplace_back(roi_stream_raw);
 
             #ifdef DEBUG
-            fmt::print("  ✅ Created ROI sub-stream for region {} (IFD[{}] [{},{}] {}x{})\n",
+            cucim::print("  ✅ Created ROI sub-stream for region {} (IFD[{}] [{},{}] {}x{})\n",
                       i, ifd_info.index, region.x, region.y, region.width, region.height);
             #endif
         }
@@ -1045,7 +1068,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
             if (!decode_buffers[i].allocate(buffer_size, use_device_memory))
             {
                 #ifdef DEBUG
-                fmt::print("  ⚠️  Failed to allocate buffer for region {}\n", i);
+                cucim::print("  ⚠️  Failed to allocate buffer for region {}\n", i);
                 #endif
                 images.emplace_back(nullptr);
                 continue;
@@ -1074,7 +1097,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
             if (status != NVIMGCODEC_STATUS_SUCCESS)
             {
                 #ifdef DEBUG
-                fmt::print("  ⚠️  Failed to create image object for region {}\n", i);
+                cucim::print("  ⚠️  Failed to create image object for region {}\n", i);
                 #endif
                 images.emplace_back(nullptr);
                 continue;
@@ -1084,7 +1107,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
             results[i].buffer_size = buffer_size;
 
             #ifdef DEBUG
-            fmt::print("  ✅ Created image object for region {} ({}x{}, {} bytes)\n",
+            cucim::print("  ✅ Created image object for region {} ({}x{}, {} bytes)\n",
                       i, region.width, region.height, buffer_size);
             #endif
         }
@@ -1110,13 +1133,13 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
         if (valid_streams.empty())
         {
             #ifdef DEBUG
-            fmt::print("❌ No valid regions to decode\n");
+            cucim::print("❌ No valid regions to decode\n");
             #endif
             return results;
         }
 
         #ifdef DEBUG
-        fmt::print("  📦 Batch decoding {} valid regions (out of {})\n",
+        cucim::print("  📦 Batch decoding {} valid regions (out of {})\n",
                   valid_streams.size(), batch_size);
         #endif
 
@@ -1128,7 +1151,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
         decode_params.apply_exif_orientation = 1;
 
         DecoderChoice decoder_choice =
-            choose_decoder(manager, valid_streams.data(), valid_images.data(), valid_streams.size(), decode_params);
+            choose_decoder(manager, ifd_info, valid_streams.data(), valid_images.data(), valid_streams.size(), decode_params);
         for (size_t vi = 0; vi < valid_indices.size(); ++vi)
         {
             auto& provenance = results[valid_indices[vi]].provenance;
@@ -1158,7 +1181,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
         if (status != NVIMGCODEC_STATUS_SUCCESS)
         {
             #ifdef DEBUG
-            fmt::print("❌ Failed to schedule batch decoding (status: {})\n", static_cast<int>(status));
+            cucim::print("❌ Failed to schedule batch decoding (status: {})\n", static_cast<int>(status));
             #endif
             return results;
         }
@@ -1191,7 +1214,7 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
         if (status != NVIMGCODEC_STATUS_SUCCESS)
         {
             #ifdef DEBUG
-            fmt::print("❌ Failed to get batch processing status (status: {})\n", static_cast<int>(status));
+            cucim::print("❌ Failed to get batch processing status (status: {})\n", static_cast<int>(status));
             #endif
             return results;
         }
@@ -1230,14 +1253,14 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
                 results[i].success = true;
                 results[i].provenance.success = true;
 #    ifdef DEBUG
-                fmt::print("  ✅ Region {} decoded successfully\n", i);
+                cucim::print("  ✅ Region {} decoded successfully\n", i);
 #endif
             }
             else
             {
                 results[i].provenance.failure_reason = "decoder_processing_failed";
 #    ifdef DEBUG
-                fmt::print("  ❌ Region {} decode failed (status: {})\n",
+                cucim::print("  ❌ Region {} decode failed (status: {})\n",
                           i, static_cast<int>(decode_statuses[vi]));
 #endif
             }
@@ -1246,16 +1269,16 @@ std::vector<BatchDecodeResult> decode_batch_regions_nvimgcodec(
 #ifdef DEBUG
         size_t success_count = 0;
         for (const auto& r : results) if (r.success) ++success_count;
-        fmt::print("✅ Batch decode complete: {}/{} regions successful\n", success_count, batch_size);
-#endif
+        cucim::print("✅ Batch decode complete: {}/{} regions successful\n", success_count, batch_size);
+        #endif
 
         return results;
     }
     catch (const std::exception& e)
     {
-#ifdef DEBUG
-        fmt::print("❌ Exception in batch decoding: {}\n", e.what());
-#endif
+        #ifdef DEBUG
+        cucim::print("❌ Exception in batch decoding: {}\n", e.what());
+        #endif
         return results;
     }
 }
@@ -1300,9 +1323,9 @@ BatchDecodeState schedule_batch_decode(
         auto& manager = NvImageCodecTiffParserManager::instance();
         if (!manager.is_available())
         {
-#ifdef DEBUG
-            fmt::print("❌ Schedule batch: nvImageCodec manager not initialized\n");
-#endif
+            #ifdef DEBUG
+            cucim::print("❌ Schedule batch: nvImageCodec manager not initialized\n");
+            #endif
             return state;
         }
 
@@ -1332,9 +1355,9 @@ BatchDecodeState schedule_batch_decode(
             impl->use_device_memory = false;
         }
 
-        for (auto& sample_provenance : impl->provenance)
+        for (auto& sample : impl->provenance)
         {
-            sample_provenance = make_provenance(
+            sample = make_provenance(
                 ifd_info, DecodeBackend::kUnknown, impl->use_device_memory, cuda_stream != cudaStream_t(0));
         }
 
@@ -1368,6 +1391,8 @@ BatchDecodeState schedule_batch_decode(
 
             if (status != NVIMGCODEC_STATUS_SUCCESS)
             {
+                impl->provenance[i].api_status = status;
+                impl->provenance[i].failure_reason = "roi_substream_creation_failed";
                 impl->roi_streams_raii.emplace_back(nullptr);
                 continue;
             }
@@ -1418,6 +1443,7 @@ BatchDecodeState schedule_batch_decode(
                 }
                 else
                 {
+                    impl->provenance[i].failure_reason = "missing_output_buffer";
                     impl->images_raii.emplace_back(nullptr);
                     continue;
                 }
@@ -1427,6 +1453,7 @@ BatchDecodeState schedule_batch_decode(
                 // Allocate a fresh decode buffer
                 if (!decode_buffers[i].allocate(buffer_size, impl->use_device_memory))
                 {
+                    impl->provenance[i].failure_reason = "output_allocation_failed";
                     impl->images_raii.emplace_back(nullptr);
                     continue;
                 }
@@ -1454,6 +1481,8 @@ BatchDecodeState schedule_batch_decode(
             nvimgcodecStatus_t status = nvimgcodecImageCreate(manager.get_instance(), &image_raw, &output_image_info);
             if (status != NVIMGCODEC_STATUS_SUCCESS)
             {
+                impl->provenance[i].api_status = status;
+                impl->provenance[i].failure_reason = "output_image_creation_failed";
                 impl->images_raii.emplace_back(nullptr);
                 continue;
             }
@@ -1493,7 +1522,7 @@ BatchDecodeState schedule_batch_decode(
         decode_params.apply_exif_orientation = 1;
 
         DecoderChoice decoder_choice = choose_decoder(
-            manager, impl->roi_streams.data(), impl->images.data(), impl->roi_streams.size(), decode_params);
+            manager, ifd_info, impl->roi_streams.data(), impl->images.data(), impl->roi_streams.size(), decode_params);
         for (size_t vi = 0; vi < impl->valid_indices.size(); ++vi)
         {
             auto& sample_provenance = impl->provenance[impl->valid_indices[vi]];
@@ -1529,7 +1558,7 @@ BatchDecodeState schedule_batch_decode(
                 impl->provenance[index].failure_reason = "decode_scheduling_failed";
             }
 #    ifdef DEBUG
-            fmt::print("❌ Failed to schedule batch decoding (status: {})\n", static_cast<int>(status));
+            cucim::print("❌ Failed to schedule batch decoding (status: {})\n", static_cast<int>(status));
 #endif
             // No manual cleanup needed — ~BatchDecodeStateImpl handles buffer
             // and future cleanup when `state` is destroyed by the caller.
@@ -1537,8 +1566,9 @@ BatchDecodeState schedule_batch_decode(
         }
 
 #ifdef DEBUG
-        fmt::print("✅ Scheduled batch decode of {} regions\n", impl->roi_streams.size());
+        cucim::print("✅ Scheduled batch decode of {} regions\n", impl->roi_streams.size());
 #endif
+        impl->scheduled = true;
     }
 
     return state;
@@ -1562,63 +1592,38 @@ std::vector<BatchDecodeResult> wait_batch_decode(BatchDecodeState& state)
         results[i].provenance = impl->provenance[i];
     }
 
-    if (!impl->future || impl->roi_streams.empty())
+    if (!state.is_valid())
     {
         return results;
     }
-
-    // Wait for all decode operations to complete
+    const bool completed = impl->wait_for_completion();
     for (const size_t index : impl->valid_indices)
     {
-        results[index].provenance.future_wait_attempted = true;
-    }
-    nvimgcodecStatus_t status = nvimgcodecFutureWaitForAll(impl->future);
-    if (status != NVIMGCODEC_STATUS_SUCCESS)
-    {
-        for (auto& result : results)
+        auto& sample = results[index].provenance;
+        sample.future_wait_attempted = true;
+        sample.future_wait_completed = impl->wait_status == NVIMGCODEC_STATUS_SUCCESS;
+        sample.cuda_stream_synchronize_attempted = impl->use_device_memory;
+        sample.cuda_stream_synchronize_completed = impl->use_device_memory && impl->stream_status == cudaSuccess;
+        if (!sample.future_wait_completed)
         {
-            result.provenance.api_status = status;
-            result.provenance.failure_reason = "decode_wait_failed";
+            sample.api_status = impl->wait_status;
+            sample.failure_reason = "decode_wait_failed";
         }
-#    ifdef DEBUG
-        fmt::print("❌ Failed to wait for batch decode (status: {})\n", static_cast<int>(status));
-#endif
-        // No manual cleanup — ~BatchDecodeStateImpl handles it.
+        else if (impl->stream_status != cudaSuccess)
+        {
+            sample.api_status = impl->stream_status;
+            sample.failure_reason = "cuda_stream_synchronize_failed";
+        }
+    }
+    if (!completed)
+    {
         return results;
-    }
-    for (const size_t index : impl->valid_indices)
-    {
-        results[index].provenance.future_wait_completed = true;
-    }
-
-    // Synchronize stream if using GPU
-    if (impl->use_device_memory)
-    {
-        for (const size_t index : impl->valid_indices)
-        {
-            results[index].provenance.cuda_stream_synchronize_attempted = true;
-        }
-        const cudaError_t sync_status = cudaStreamSynchronize(impl->cuda_stream);
-        for (const size_t index : impl->valid_indices)
-        {
-            auto& provenance = results[index].provenance;
-            provenance.cuda_stream_synchronize_completed = sync_status == cudaSuccess;
-            if (sync_status != cudaSuccess)
-            {
-                provenance.api_status = sync_status;
-                provenance.failure_reason = "cuda_stream_synchronize_failed";
-            }
-        }
-        if (sync_status != cudaSuccess)
-        {
-            return results;
-        }
     }
 
     // Get processing status for each image
     std::vector<nvimgcodecProcessingStatus_t> decode_statuses(impl->roi_streams.size(), NVIMGCODEC_PROCESSING_STATUS_UNKNOWN);
     size_t status_size = impl->roi_streams.size();
-    status = nvimgcodecFutureGetProcessingStatus(impl->future, decode_statuses.data(), &status_size);
+    const auto status = nvimgcodecFutureGetProcessingStatus(impl->future, decode_statuses.data(), &status_size);
 
     if (status != NVIMGCODEC_STATUS_SUCCESS)
     {
@@ -1628,7 +1633,7 @@ std::vector<BatchDecodeResult> wait_batch_decode(BatchDecodeState& state)
             result.provenance.failure_reason = "processing_status_query_failed";
         }
 #    ifdef DEBUG
-        fmt::print("❌ Failed to get batch processing status (status: {})\n", static_cast<int>(status));
+        cucim::print("❌ Failed to get batch processing status (status: {})\n", static_cast<int>(status));
 #endif
         return results;  // All results already initialized to failure
     }
@@ -1637,10 +1642,10 @@ std::vector<BatchDecodeResult> wait_batch_decode(BatchDecodeState& state)
     for (size_t vi = 0; vi < impl->valid_indices.size(); ++vi)
     {
         size_t i = impl->valid_indices[vi];
-        results[i].provenance.processing_status = vi < decode_statuses.size() ?
-                                                      decode_statuses[vi] :
-                                                      static_cast<uint32_t>(NVIMGCODEC_PROCESSING_STATUS_UNKNOWN);
-        if (vi < decode_statuses.size() && decode_statuses[vi] == NVIMGCODEC_PROCESSING_STATUS_SUCCESS)
+        const bool has_status = vi < status_size && vi < decode_statuses.size();
+        results[i].provenance.processing_status =
+            has_status ? decode_statuses[vi] : static_cast<uint32_t>(NVIMGCODEC_PROCESSING_STATUS_UNKNOWN);
+        if (has_status && decode_statuses[vi] == NVIMGCODEC_PROCESSING_STATUS_SUCCESS)
         {
             if (impl->owns_buffers)
             {
@@ -1672,7 +1677,7 @@ std::vector<BatchDecodeResult> wait_batch_decode(BatchDecodeState& state)
     #ifdef DEBUG
     size_t success_count = 0;
     for (const auto& r : results) if (r.success) ++success_count;
-    fmt::print("✅ Batch decode complete: {}/{} regions successful\n", success_count, impl->batch_size);
+    cucim::print("✅ Batch decode complete: {}/{} regions successful\n", success_count, impl->batch_size);
     #endif
 
     return results;
