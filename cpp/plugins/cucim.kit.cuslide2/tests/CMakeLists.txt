@@ -1,6 +1,6 @@
 #
 # cmake-format: off
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
 #
@@ -20,6 +20,7 @@ add_executable(cuslide2_tests
         test_philips_tiff.cpp
         test_ome_xml.cpp
         test_nvimgcodec_version.cpp
+        test_decoder_provenance.cpp
         )
 set_target_properties(cuslide2_tests
     PROPERTIES

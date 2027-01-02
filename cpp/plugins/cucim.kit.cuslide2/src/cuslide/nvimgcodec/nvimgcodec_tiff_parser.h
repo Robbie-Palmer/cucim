@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <array>
 #include <memory>
 #include <map>
 #include <unordered_map>
@@ -75,6 +76,7 @@ struct IfdInfo
     uint32_t num_channels;                   // Number of channels (typically 3 for RGB)
     uint32_t bits_per_sample;                // Bits per channel (8, 16, etc.)
     std::string codec;                       // Compression codec (jpeg, jpeg2k, deflate, etc.) - replace with int  : 0,1,2, for each codec type
+    std::string compression_codec; // Exact TIFF compression name for provenance; does not affect decoder routing
     nvimgcodecCodeStream_t sub_code_stream;  // nvImageCodec code stream for this IFD
 
     // Metadata fields (extracted from nvImageCodec metadata API)
@@ -371,6 +373,11 @@ public:
      */
     nvimgcodecDecoder_t get_decoder() const { return decoder_; }
 
+    /** Return a decoder whose allowed backends contain only @p backend_kind. */
+    nvimgcodecDecoder_t get_backend_decoder(nvimgcodecBackendKind_t backend_kind) const;
+    /** Whether a CPU-only TIFF decoder is eligible for this IFD. */
+    bool allows_cpu_backend(const IfdInfo& ifd_info) const;
+
     /**
      * @brief Get the decoder to use for an IFD with the given codec
      *
@@ -423,6 +430,7 @@ private:
 
     nvimgcodecInstance_t instance_;
     nvimgcodecDecoder_t decoder_;
+    std::array<nvimgcodecDecoder_t, 4> backend_decoders_{};
     nvimgcodecDecoder_t gpu_only_decoder_ = nullptr;  // created on first use
     bool gpu_only_decoder_created_ = false;
     bool cpu_only_mode_ = false;

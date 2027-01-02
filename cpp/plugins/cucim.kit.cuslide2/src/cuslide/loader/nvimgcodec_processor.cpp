@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -143,6 +143,12 @@ void NvImageCodecProcessor::set_output_buffer_provider(OutputBufferProvider prov
     output_buffer_provider_ = std::move(provider);
 }
 
+std::string NvImageCodecProcessor::decoder_provenance() const
+{
+    std::lock_guard<std::mutex> lock(provenance_mutex_);
+    return last_provenance_json_;
+}
+
 uint32_t NvImageCodecProcessor::preferred_loader_prefetch_factor() const
 {
     return preferred_loader_prefetch_factor_;
@@ -185,8 +191,11 @@ uint32_t NvImageCodecProcessor::request(std::deque<uint32_t>& batch_item_counts,
             auto state = schedule_roi_batch(requests);
             if (!state.is_valid())
             {
-                throw std::runtime_error(std::format("Failed to schedule IFD[{}] batch decode with nvImageCodec",
-                                                     ifd_index_));
+                // Keep the failed chunk with this batch, so wait_batch can
+                // report it after the previous output has been consumed.
+                pending_batch_.chunks.push_back(std::move(state));
+                next_decode_index_ = end;
+                break;
             }
             pending_batch_.chunks.push_back(std::move(state));
             next_decode_index_ = chunk_end;
@@ -229,17 +238,30 @@ uint32_t NvImageCodecProcessor::wait_batch(uint32_t index_in_task,
     }
 
     uint32_t decoded = 0;
+    bool failed = false;
+    std::vector<cuslide2::nvimgcodec::DecodeProvenance> provenance;
     for (auto& chunk : batch.chunks)
     {
         const auto results = cuslide2::nvimgcodec::wait_batch_decode(chunk);
-        if (results.empty() || std::any_of(results.begin(), results.end(),
-                                           [](const auto& result) { return !result.success; }))
+        failed = failed || results.empty();
+        for (const auto& result : results)
         {
-            throw std::runtime_error(std::format("Failed to decode IFD[{}] batch with nvImageCodec. "
-                                                 "Check that nvTIFF and the required codec libraries are installed.",
-                                                 ifd_index_));
+            provenance.push_back(result.provenance);
+            failed = failed || !result.success;
+            decoded += result.success;
         }
-        decoded += static_cast<uint32_t>(results.size());
+    }
+    auto report = cuslide2::nvimgcodec::decode_provenance_json(provenance);
+    if (failed)
+    {
+        throw std::runtime_error(std::format(
+            "Failed to decode IFD[{}] batch with nvImageCodec. "
+            "Check that nvTIFF and the required codec libraries are installed. Provenance: {}",
+            ifd_index_, report));
+    }
+    {
+        std::lock_guard<std::mutex> lock(provenance_mutex_);
+        last_provenance_json_ = std::move(report);
     }
     return decoded;
 }
@@ -247,10 +269,10 @@ uint32_t NvImageCodecProcessor::wait_batch(uint32_t index_in_task,
 std::shared_ptr<cucim::cache::ImageCacheValue> NvImageCodecProcessor::wait_for_processing(uint32_t index)
 {
     (void)index;
-    // Zero-copy path: decoded data is written directly into the raster ring
+    // Direct-output path: decoded data is written into the raster ring
     // buffer via OutputBufferProvider.  This method should never be called on
     // NvImageCodecProcessor — use next_data() instead.
-    assert(false && "wait_for_processing() should not be called in zero-copy mode; use next_data() instead");
+    assert(false && "wait_for_processing() should not be called in direct-output mode; use next_data() instead");
     return nullptr;
 }
 
@@ -298,7 +320,7 @@ cuslide2::nvimgcodec::BatchDecodeState NvImageCodecProcessor::schedule_roi_batch
 
     // Schedule batch decode asynchronously on the dedicated CUDA stream.
     // When output_buffers is non-empty, nvImageCodec decodes directly into
-    // those caller-owned buffers (zero-copy).
+    // those caller-owned buffers.
     state = cuslide2::nvimgcodec::schedule_batch_decode(
         ifd_info,
         tiff_parser_.get_main_code_stream(),

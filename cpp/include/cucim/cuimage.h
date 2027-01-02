@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2020-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -135,6 +135,9 @@ public:
     Metadata raw_metadata() const;
 
     Metadata metadata() const;
+
+    /** JSON decoder provenance for the latest read or loaded batch. */
+    Metadata decoder_provenance() const;
 
     uint16_t ndim() const;
 

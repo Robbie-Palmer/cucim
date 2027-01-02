@@ -1,5 +1,5 @@
 #
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 
@@ -182,6 +182,7 @@ _CHECK_READ = textwrap.dedent(
                           memory_capacity=16)
             img = CuImage(sys.argv[1])
             key = f"{mode}-{device}"
+            reports = []
             try:
                 if mode == "batch":
                     # Destroy a prefetched reader without consuming its first batch.
@@ -190,8 +191,11 @@ _CHECK_READ = textwrap.dedent(
                     del pending
                     reader = img.read_region(locations, size, device=device,
                                              num_workers=1, batch_size=batch_size)
-                    arrays = [cp.asnumpy(cp.asarray(batch)) if device == "cuda"
-                              else np.array(batch) for batch in reader]
+                    arrays = []
+                    for batch in reader:
+                        reports.append(batch.decoder_provenance)
+                        arrays.append(cp.asnumpy(cp.asarray(batch)) if device == "cuda"
+                                      else np.array(batch))
                     region = np.concatenate(arrays)
                 else:
                     region = img.read_region(locations[0], size, device=device)
@@ -199,7 +203,7 @@ _CHECK_READ = textwrap.dedent(
             except RuntimeError as e:
                 out[key] = {"error": str(e)}
                 continue
-            out[key] = {"region": region.tolist()}
+            out[key] = {"region": region.tolist(), "reports": reports}
     print("RESULT" + json.dumps(out))
     """
 )
@@ -265,3 +269,17 @@ def test_cuslide2_cached_and_batched_deflate(tmp_path, batch_size):
     for key, outcome in result.items():
         assert "error" not in outcome, (key, outcome)
         _assert_read_pixels(key, outcome, image, batch_size, tolerance=0)
+        if key.startswith("batch"):
+            reports = outcome["reports"]
+            assert [len(report["samples"]) for report in reports] == [
+                batch_size,
+                1,
+            ]
+            for report in reports:
+                for sample in report["samples"]:
+                    assert sample["codec"] == "deflate"
+                    assert sample["boundaries"]["future_wait_completed"]
+                    if key.endswith("-cuda"):
+                        assert sample["boundaries"][
+                            "cuda_stream_synchronize_completed"
+                        ]
